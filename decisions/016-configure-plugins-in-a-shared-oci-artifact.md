@@ -94,6 +94,23 @@ disabled packages. Older readers may silently ignore the map.
 | What changes in both resolvers? | Parse a qualified ref | Expand a new map |
 | Meets the spike as written? | No | Yes |
 
+### Choosing a tag or digest
+
+Both options preserve direct OCI references. Only customers using
+`{{inherit}}` need to migrate. Use `ref://` to follow the catalog's registry,
+repository and revision. Use `oci://` to choose a tag or pin a digest.
+
+| Version choice for the backend | Option 1 | Option 2 |
+| --- | --- | --- |
+| Follow the catalog | `ref://tools!tools-backend` | `ref://tools` with `tools-backend` under `members` |
+| Choose a tag | `oci://registry.example.org/team/tools:1.2!tools-backend` | Same direct OCI reference as Option 1 |
+| Pin a digest | `oci://registry.example.org/team/tools@sha256:<digest>!tools-backend` | Same direct OCI reference as Option 1 |
+
+A tag can move. To keep both plugins on the same immutable image, use the
+same full digest on both direct entries and retain their respective selectors.
+Neither option adds tag or digest overrides to `ref://`. Supporting `members`
+on a direct OCI reference would be a separate extension to Option 2.
+
 ### Repository impact
 
 Both options require changes to the TypeScript installer and the Go operator.
@@ -112,9 +129,17 @@ tests for Helm and both operator processing modes. Verify that the example
 keeps the frontend disabled and applies the backend configuration regardless
 of catalog order.
 
+Also test a catalog default and a direct override for the same registry,
+repository and selector with a different tag or digest. The TypeScript installer
+keys OCI entries by repository (including registry) and selector, while the Go
+operator merges by full package string, including the revision. Verify that
+each mode installs the requested revision exactly once and leaves sibling
+settings intact. Treat differences as a compatibility issue to resolve before
+documenting override precedence.
+
 ### Resolution rules for either option
 
-1. For the new syntax, resolve the image basename against all concrete OCI
+1. For the new `ref://` syntax, resolve the image basename against all concrete OCI
    catalog or include entries before filtering disabled plugins. Require a
    single repository and revision. Reject missing or ambiguous matches
    regardless of entry order. Preserve ordinary references and existing
