@@ -94,6 +94,24 @@ disabled packages. Older readers may silently ignore the map.
 | What changes in both resolvers? | Parse a qualified ref | Expand a new map |
 | Meets the spike as written? | No | Yes |
 
+### Repository impact
+
+Both options require changes to the TypeScript installer and the Go operator.
+Only Option 2 adds a field to the operator API.
+
+| Repository | Option 1 — Selector suffix | Option 2 — Members map |
+| --- | --- | --- |
+| `rhdh-plugins` | Parse the suffix before catalog lookup so the installer resolves the image and keeps the requested selector. | Validate and expand the map into individual package entries before the installer merges overrides and filters disabled plugins. |
+| `rhdh-operator` | Teach the Go resolver to match the image and selector separately. The existing `package` string carries both, so the CRD stays unchanged. | Extend the CRD and Go types so inline and ConfigMap processing preserve the map. Expand it in operator mode or forward it to the installer in init container mode. |
+| `rhdh-chart` | No template change expected. The chart already forwards the package string. | No template change expected. The existing chart rendered `dynamicPlugins.plugins` with nested member settings intact. Schema validation and examples can document the new field. |
+| `rhdh-plugin-export-overlays` | No catalog format change expected. Existing OCI entries already carry selectors after `!`. | No catalog format change expected. The map keys reuse those same selectors. |
+
+For either option, `rhdh` must consume the updated installer dependency so the
+hub image supports the syntax. Update the migration guide and add end-to-end
+tests for Helm and both operator processing modes. Verify that the example
+keeps the frontend disabled and applies the backend configuration regardless
+of catalog order.
+
 ### Resolution rules for either option
 
 1. For the new syntax, resolve the image basename against all concrete OCI
