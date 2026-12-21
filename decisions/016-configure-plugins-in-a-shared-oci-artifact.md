@@ -14,9 +14,32 @@ reference with the same bare reference can therefore target the wrong plugin or
 fail lookup. Customers need an unambiguous migration before RHDH removes
 `{{inherit}}`.
 
-For example, assume the catalog supplies `oci://registry.example.org/team/tools:1.2`
-with members `tools-ui` and `tools-backend`. A customer can migrate from this
-configuration:
+### Why the processing mode matters
+
+Consider two catalog entries for the same image, with selectors that differ
+from its name. Assume these are the only entries available to each resolver.
+
+- `oci://registry.example.org/team/tools:1.2!tools-ui`
+- `oci://registry.example.org/team/tools:1.2!tools-backend`
+
+| Customer input today | TypeScript installer with these includes | Go operator with these inline defaults and strict resolution |
+| --- | --- | --- |
+| `ref://tools` | Selects the first entry. Reversing the list changes the target. | No matching plugin |
+| `ref://tools-backend` | No matching image | Selects the backend |
+| `ref://tools!tools-backend` | No matching image | No matching plugin |
+
+The [installer](https://github.com/redhat-developer/rhdh-plugins/blob/ba91e0b110a4391e977e8d5105f72aafe3fb95fb/workspaces/install-dynamic-plugins/packages/install-dynamic-plugins/src/installer.ts#L253-L289)
+indexes image names. The [operator](https://github.com/redhat-developer/rhdh-operator/blob/bbdda0f98f87bb2aedfcf174a2a8f39c27c06bdc/pkg/model/dynamic-plugins-reference.go#L154-L231)
+compares the reference with each plugin's extracted name. This lets it
+distinguish two directories in the same image. See
+[operator PR #3556](https://github.com/redhat-developer/rhdh-operator/pull/3556).
+With operator processing off, inline matches can still resolve in Go.
+Unmatched references can pass through to the installer, where lookup can
+still fail.
+
+The following legacy installer configuration is the migration example.
+Strict Go lookup can also fail here because it looks for a base named
+`tools` before applying the selector.
 
 ```yaml
 plugins:
@@ -31,13 +54,17 @@ plugins:
 
 ## Decision
 
-Choose one public syntax for multi-plugin references. The decision is open
-for review. **Option 1** is the smallest migration if the feature owner agrees
-to retain suffixes and allow repeated references. **Option 2** meets the
-[current spike requirements](https://redhat.atlassian.net/browse/RHIDP-17645)
-for one artifact reference without a path suffix. Prefer Option 2 if those
-requirements stand. Supporting both would introduce two ways to express the
-same override and require rules for mixing them.
+Use one resolution contract across Helm and both operator processing modes.
+Given equivalent catalog data and user settings, switching modes or reversing
+catalog order must preserve the selected packages, activation and application
+configuration, or produce the same actionable error.
+
+The syntax remains open for review. **Option 2** is the only choice that meets
+the [current spike requirements](https://redhat.atlassian.net/browse/RHIDP-17645)
+for one suffix-free artifact reference. If the feature owner accepts one
+reference per plugin, **Option 1** minimizes migration work and **Option 3**
+extends an existing operator convention. Choose one migration syntax and
+preserve existing unambiguous references.
 
 ### Option 1 — Keep the selector on each reference
 
@@ -84,50 +111,67 @@ The operator must preserve the map in its CRD, inline configuration and
 ConfigMap handling. Each resolver must expand the map before filtering
 disabled packages. Older readers may silently ignore the map.
 
-### Comparison
+### Option 3 — Reference individual catalog plugins
 
-| Question | Option 1 | Option 2 |
+Use the name that ADR-003 assigns to each catalog entry. For an OCI URL
+with a selector, use the text after the first `!`. Otherwise use the image
+basename. The two names can differ, as they do in this example.
+
+```yaml
+plugins:
+  - package: ref://tools-ui
+    enabled: false
+  - package: ref://tools-backend
+    enabled: true
+    pluginConfig:
+      tools:
+        region: east
+```
+
+The operator already resolves these references against the two inline entries.
+The installer would need to index individual names too. Every configurable
+member needs a catalog entry. A bare plugin name cannot identify which image
+to inspect for an unlisted sibling.
+
+Preserve an existing image-name reference when it has one unambiguous target.
+If a name matches both a selector and a different image, reject the ambiguity
+and identify both candidates. For example, a separate image named
+`tools-backend` could collide with the backend above. Audit such collisions
+before rollout. Moving a plugin to another image preserves customer YAML
+only if the catalog continues to expose the same name.
+
+### Benefits and trade-offs
+
+| Option | Benefits | Costs and limitations |
 | --- | --- | --- |
-| What changes in customer YAML? | Edit each package string | Group entries by image |
-| How many references for two plugins? | Two | One |
-| Where is the existing selector visible? | Package suffix | Member key |
-| What changes in both resolvers? | Parse a qualified ref | Expand a new map |
-| Meets the spike as written? | No | Yes |
+| 1. Selector suffix | Edit only the package string. The image disambiguates identical selectors. | Repeats the artifact and retains the suffix. Both constraints need revisiting. |
+| 2. Members map | One reference selects the revision for all configured siblings. Meets the spike as written. | Introduces a nested API and CRD change. Older readers may ignore the map. |
+| 3. Catalog plugin name | Uses ordinary plugin YAML and existing Go lookup. Customers need no image name. | Requires unique names and complete catalog coverage. Uses multiple references and can collide with legacy image names. |
 
 ### Choosing a tag or digest
 
-Both options preserve direct OCI references. Only customers using
-`{{inherit}}` need to migrate. Use `ref://` to follow the catalog's registry,
-repository and revision. Use `oci://` to choose a tag or pin a digest.
-
-| Version choice for the backend | Option 1 | Option 2 |
-| --- | --- | --- |
-| Follow the catalog | `ref://tools!tools-backend` | `ref://tools` with `tools-backend` under `members` |
-| Choose a tag | `oci://registry.example.org/team/tools:1.2!tools-backend` | Same direct OCI reference as Option 1 |
-| Pin a digest | `oci://registry.example.org/team/tools@sha256:<digest>!tools-backend` | Same direct OCI reference as Option 1 |
-
-A tag can move. To keep both plugins on the same immutable image, use the
-same full digest on both direct entries and retain their respective selectors.
-Neither option adds tag or digest overrides to `ref://`. Supporting `members`
-on a direct OCI reference would be a separate extension to Option 2.
+All three options keep `ref://` catalog-managed. Existing direct OCI
+references remain valid. To select a tag use
+`oci://registry.example.org/team/tools:1.2!tools-backend`. To pin an immutable
+revision use `oci://registry.example.org/team/tools@sha256:<digest>!tools-backend`.
+Repeat the full digest for each sibling that must use the same image.
+Extending `members` to direct OCI references is outside this decision.
 
 ### Repository impact
 
-Both options require changes to the TypeScript installer and the Go operator.
-Only Option 2 adds a field to the operator API.
+| Repository | Option 1 — Selector suffix | Option 2 — Members map | Option 3 — Catalog plugin name |
+| --- | --- | --- | --- |
+| `rhdh-plugins` | Split the image and selector before lookup. | Validate and expand members before filtering and merging. | Index individual names, preserve unambiguous image lookups and detect collisions. |
+| `rhdh-operator` | Parse both parts in Go using the existing package field. | Extend the CRD and Go types. Expand members in operator mode or preserve them for the installer. | Reuse name extraction. Check ambiguity and fallback behavior in both modes. No new CRD field. |
+| `rhdh-chart` | Already forwards the package string. | Existing template preserved nested settings in a render test. Document and validate the field. | Already forwards ordinary references. |
+| `rhdh-plugin-export-overlays` | Reuse existing OCI selectors. | Use the same selectors as member keys. | Audit generated defaults for missing members and duplicate names. Publish missing entries before migration. |
 
-| Repository | Option 1 — Selector suffix | Option 2 — Members map |
-| --- | --- | --- |
-| `rhdh-plugins` | Parse the suffix before catalog lookup so the installer resolves the image and keeps the requested selector. | Validate and expand the map into individual package entries before the installer merges overrides and filters disabled plugins. |
-| `rhdh-operator` | Teach the Go resolver to match the image and selector separately. The existing `package` string carries both, so the CRD stays unchanged. | Extend the CRD and Go types so inline and ConfigMap processing preserve the map. Expand it in operator mode or forward it to the installer in init container mode. |
-| `rhdh-chart` | No template change expected. The chart already forwards the package string. | No template change expected. The existing chart rendered `dynamicPlugins.plugins` with nested member settings intact. Schema validation and examples can document the new field. |
-| `rhdh-plugin-export-overlays` | No catalog format change expected. Existing OCI entries already carry selectors after `!`. | No catalog format change expected. The map keys reuse those same selectors. |
-
-For either option, `rhdh` must consume the updated installer dependency so the
-hub image supports the syntax. Update the migration guide and add end-to-end
-tests for Helm and both operator processing modes. Verify that the example
-keeps the frontend disabled and applies the backend configuration regardless
-of catalog order.
+For all options, update the installer dependency and migration guide in
+`rhdh`. Run the same fixtures through Helm, inline CR and ConfigMap inputs
+with operator processing on and off where applicable. Reverse catalog order,
+include disabled defaults, and verify the frontend stays disabled and only
+the backend contributes configuration. Cover a missing sibling, duplicate
+names and a single-plugin image whose name differs from its selector.
 
 Also test a catalog default and a direct override for the same registry,
 repository and selector with a different tag or digest. The TypeScript installer
@@ -137,26 +181,28 @@ each mode installs the requested revision exactly once and leaves sibling
 settings intact. Treat differences as a compatibility issue to resolve before
 documenting override precedence.
 
-### Resolution rules for either option
+### Resolution rules
 
-1. For the new `ref://` syntax, resolve the image basename against all concrete OCI
-   catalog or include entries before filtering disabled plugins. Require a
-   single repository and revision. Reject missing or ambiguous matches
-   regardless of entry order. Preserve ordinary references and existing
-   `{{inherit}}` behavior during migration.
-2. Match the selector exactly against published selectors for that image.
-   Use explicit catalog selectors when available. If a requested selector
-   is absent, check the keys of the selected image's
-   `io.backstage.dynamic-packages` metadata. This covers legacy overrides
-   that select a sibling absent from the catalog. Reject unknown or
-   unverifiable selectors with an actionable error.
-3. Resolve each override to a concrete package using the same image revision.
+1. For Options 1 and 2, resolve the image basename against concrete OCI
+   entries before filtering disabled plugins. Require one repository and
+   revision. For Option 3, look up the complete catalog entry by name as
+   described above. Reject ambiguous matches in every mode.
+2. For Options 1 and 2, use explicit catalog selectors when available.
+   If the requested sibling is missing, verify the selector against the
+   selected image's `io.backstage.dynamic-packages` metadata. Reject unknown
+   or unverifiable selectors. Option 3 requires a catalog match.
+3. Resolve each override to its concrete catalog package and revision.
    Treat a pathless multi-plugin base as the image locator so it cannot trigger
    a second install. Reject duplicate user overrides of the same member.
    Omitted members retain their defaults. A config-only change preserves
    activation. Require explicit activation for a member without a default.
 4. Apply the same rules in the TypeScript installer and operator processing
    mode. Only enabled plugins contribute to the shared app config.
+   Test config-only overrides of disabled defaults and conflicting scalar
+   settings from two enabled plugins. Today a Go overlay can enable a plugin
+   when activation is omitted, and Go can overwrite a conflicting scalar
+   that TypeScript rejects. Require an explicit error for conflicting values
+   in the new flow, independent of iteration order.
 
 ## Alternatives Considered
 
@@ -177,9 +223,8 @@ additional registry lookup for those selectors.
 
 ### Negative
 
-Both options expose directory names. Moving a selector into a map changes
-where customers write it, but a directory rename still breaks configuration.
-Publishers must document and preserve selector names. A missing catalog selector
+All three options can expose directory names. Publishers must preserve those
+identifiers across compatible releases. For Options 1 and 2, a missing selector
 can require registry access even for a disable request. Disconnected deployments
 need complete catalog entries or accessible mirrored metadata.
 
